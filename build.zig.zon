@@ -1,0 +1,14 @@
+.{
+    .name = .flagz,
+    .version = "0.1.0",
+    .fingerprint = 0x72d9f91eafd23f7d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
