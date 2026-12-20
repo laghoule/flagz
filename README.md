@@ -1,6 +1,6 @@
 # flagz
 
-A personal Zig 0.17.1 port of Go's `flag` package. It is an instance-based
+A Zig 0.17.1 port of Go's `flag` package. It is an instance-based
 `FlagSet` with typed errors, set-owned storage, Go-compatible parsing and
 diagnostics, and support for custom flag values.
 
