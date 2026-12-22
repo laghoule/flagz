@@ -112,6 +112,7 @@ test "parse integer base zero and range" {
     try std.testing.expectEqual(@as(u64, 16), try parseUint("0x1_0"));
 }
 
+/// Parses unsigned text using Go's base-0 prefixes and underscore rules.
 fn parseUintBaseZero(original: []const u8) ValueError!u64 {
     if (original.len == 0) return error.InvalidValue;
 
@@ -306,6 +307,7 @@ pub fn parseFloat(allocator: Allocator, text: []const u8) ValueError!f64 {
     return value;
 }
 
+/// Returns a signed infinity for `inf`/`infinity`, or null for other text.
 fn parseInf(text: []const u8) ?f64 {
     var s = text;
     var negative = false;
@@ -320,6 +322,7 @@ fn parseInf(text: []const u8) ?f64 {
     return if (negative) -inf else inf;
 }
 
+/// Returns whether text is `nan` with an optional sign (a Zig extension).
 fn parseNan(text: []const u8) bool {
     var s = text;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s = s[1..];

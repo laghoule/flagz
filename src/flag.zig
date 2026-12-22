@@ -65,6 +65,8 @@ pub const Flag = struct {
     cleanup: ?Cleanup = null,
 };
 
+/// Type-erased destructor for storage owned by a `Value` context.
+/// `FlagSet.deinit` invokes it before releasing the `Flag` metadata.
 const Cleanup = struct {
     ctx: *anyopaque,
     destroy: *const fn (ctx: *anyopaque, allocator: Allocator) void,
@@ -78,6 +80,9 @@ const BuiltinKind = enum {
     duration,
 };
 
+/// Returns the runtime adapter type for one built-in value type and kind.
+/// The adapter parses and formats through `Value.VTable`, and records whether
+/// `target` is owned by the set so `destroyAny` can release it.
 fn BuiltinValue(comptime T: type, comptime kind: BuiltinKind) type {
     return struct {
         const Self = @This();
@@ -130,6 +135,7 @@ fn BuiltinValue(comptime T: type, comptime kind: BuiltinKind) type {
     };
 }
 
+/// Owned string adapter: `set` stores a copy and frees the previous value.
 const StringValue = struct {
     allocator: Allocator,
     target: *[]const u8,
@@ -610,6 +616,8 @@ pub const FlagSet = struct {
         return flag;
     }
 
+    /// Captures the value's current text as the set-owned default shown by
+    /// `printDefaults`.
     fn captureValueString(self: *FlagSet, value: Value) Error![]u8 {
         var allocating = std.Io.Writer.Allocating.init(self.allocator);
         defer allocating.deinit();
@@ -1123,6 +1131,9 @@ pub const FlagSet = struct {
         }
     }
 
+    /// Writes one flag entry using Go's `PrintDefaults` layout, including
+    /// backquoted placeholders, multi-line usage indentation, and default
+    /// quoting/omission rules.
     fn writeFlagDefault(self: *FlagSet, writer: *std.Io.Writer, flag: *Flag) std.Io.Writer.Error!void {
         _ = self;
         try writer.writeAll("  -");
@@ -1183,6 +1194,7 @@ pub const FlagSet = struct {
     }
 };
 
+/// Maps arbitrary value callback errors to the public `Error` set.
 fn classifyValueError(err: anyerror) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1201,6 +1213,7 @@ fn valueErrorText(err: anyerror) []const u8 {
     };
 }
 
+/// Writes Go-compatible quoted text for defaults and diagnostics.
 fn writeQuote(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     var i: usize = 0;
@@ -1295,6 +1308,7 @@ fn writeUnicodeEscape(writer: *std.Io.Writer, codepoint: u21) std.Io.Writer.Erro
     }
 }
 
+/// Writes usage text, indenting continuation lines like Go's `PrintDefaults`.
 fn writeUsageText(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var start: usize = 0;
     for (text, 0..) |c, index| {
@@ -1312,6 +1326,8 @@ const CustomFailure = error{
     OutOfMemory,
 };
 
+/// Test double that exercises custom `Value` callbacks, failures, booleans, and
+/// zero-default overrides.
 const CustomValue = struct {
     value: []const u8,
     set_calls: usize = 0,
