@@ -32,6 +32,10 @@ zig build run -- -v -count 2 -ratio 1.5 -delay 500ms -name Zig
 - Prefer explicit invariants, assertions, bounded functions, and simple control
   flow.
 - Keep functions small and names clear, with units in names where applicable.
+- Place unit tests next to the declaration they cover rather than at the end
+  of the file. Inside a container, avoid local names that shadow declarations
+  in that container (for example, use `flag_set` in `FlagSet` tests instead
+  of `set`).
 - Preserve existing naming and comment conventions; avoid unrelated rewrites.
 
 ## Architecture
