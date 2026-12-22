@@ -316,6 +316,259 @@ pub const FlagSet = struct {
         self.remaining_args = arguments[i..];
     }
 
+    test "direct set updates visited state only on success" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const count = try flag_set.addInt("count", 1, "count");
+
+        try std.testing.expectError(error.UnknownFlag, flag_set.set("missing", "5"));
+        try std.testing.expect(!flag_set.visited("count"));
+        try std.testing.expectEqual(@as(usize, 0), flag_set.visitedCount());
+
+        try flag_set.set("count", "5");
+        try std.testing.expectEqual(@as(i64, 5), count.*);
+        try std.testing.expect(flag_set.visited("count"));
+        try std.testing.expectEqual(@as(usize, 1), flag_set.visitedCount());
+
+        try std.testing.expectError(error.InvalidValue, flag_set.set("count", "bad"));
+        try std.testing.expectEqual(@as(i64, 5), count.*);
+        try std.testing.expect(flag_set.visited("count"));
+        try std.testing.expectEqual(@as(usize, 1), flag_set.visitedCount());
+
+        try std.testing.expectError(error.OutOfRange, flag_set.set("count", "999999999999999999999999"));
+        try std.testing.expectEqual(@as(i64, 5), count.*);
+        try std.testing.expect(flag_set.visited("count"));
+        try std.testing.expect(flag_set.message() == null);
+    }
+
+    test "parse sets built-in values and tracks remaining arguments" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const verbose = try flag_set.addBool("verbose", false, "verbose");
+        const count = try flag_set.addInt("count", 1, "count");
+        const unsigned = try flag_set.addUint("unsigned", 0, "unsigned");
+        const ratio = try flag_set.addFloat("ratio", 1.0, "ratio");
+        const delay = try flag_set.addDuration("delay", 0, "delay");
+        const name = try flag_set.addString("name", "world", "name");
+
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.visitedCount());
+
+        const arguments = [_][]const u8{
+            "--verbose",
+            "-count",
+            "-42",
+            "-unsigned=0xff",
+            "-ratio",
+            "1.5e2",
+            "-name=zig=lang",
+            "-delay",
+            "1m30s",
+            "tail",
+            "-ignored",
+        };
+        try flag_set.parse(&arguments);
+
+        try std.testing.expect(verbose.*);
+        try std.testing.expectEqual(@as(i64, -42), count.*);
+        try std.testing.expectEqual(@as(u64, 255), unsigned.*);
+        try std.testing.expectEqual(@as(f64, 150.0), ratio.*);
+        try std.testing.expectEqual(@as(i64, 90_000_000_000), delay.*);
+        try std.testing.expectEqualStrings("zig=lang", name.*);
+
+        const remaining = flag_set.args();
+        try std.testing.expectEqual(@as(usize, 2), remaining.len);
+        try std.testing.expectEqualStrings("tail", remaining[0]);
+        try std.testing.expectEqualStrings("-ignored", remaining[1]);
+
+        try std.testing.expect(flag_set.visited("verbose"));
+        try std.testing.expect(flag_set.visited("count"));
+        try std.testing.expect(flag_set.visited("unsigned"));
+        try std.testing.expect(flag_set.visited("ratio"));
+        try std.testing.expect(flag_set.visited("delay"));
+        try std.testing.expect(flag_set.visited("name"));
+        try std.testing.expect(!flag_set.visited("missing"));
+        try std.testing.expectEqual(@as(usize, 6), flag_set.visitedCount());
+        try std.testing.expect(flag_set.lookup("count").?.actual);
+
+        const second = [_][]const u8{ "-count=7", "-name", "copy", "-verbose=false" };
+        try flag_set.parse(&second);
+        try std.testing.expectEqual(@as(i64, 7), count.*);
+        try std.testing.expectEqualStrings("copy", name.*);
+        try std.testing.expect(!verbose.*);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+        try std.testing.expectEqual(@as(usize, 6), flag_set.visitedCount());
+    }
+
+    test "parse accepts Zig numeric literal forms" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const count = try flag_set.addInt("count", 0, "count");
+        const unsigned = try flag_set.addUint("unsigned", 0, "unsigned");
+        const ratio = try flag_set.addFloat("ratio", 0, "ratio");
+
+        const arguments = [_][]const u8{
+            "-count=0x1_0",
+            "-unsigned",
+            "0o1_7",
+            "-ratio",
+            "0x1.8",
+        };
+        try flag_set.parse(&arguments);
+
+        try std.testing.expectEqual(@as(i64, 16), count.*);
+        try std.testing.expectEqual(@as(u64, 15), unsigned.*);
+        try std.testing.expectEqual(@as(f64, 1.5), ratio.*);
+    }
+
+    test "parse handles terminators and flag-looking values" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const b = try flag_set.addBool("b", false, "bool");
+        const i = try flag_set.addInt("i", 0, "int");
+        const s = try flag_set.addString("s", "default", "string");
+
+        const with_terminator = [_][]const u8{ "-i", "-7", "-b", "--", "-i", "9" };
+        try flag_set.parse(&with_terminator);
+        try std.testing.expectEqual(@as(i64, -7), i.*);
+        try std.testing.expect(b.*);
+        try std.testing.expectEqual(@as(usize, 2), flag_set.args().len);
+        try std.testing.expectEqualStrings("-i", flag_set.args()[0]);
+        try std.testing.expectEqualStrings("9", flag_set.args()[1]);
+
+        const single_dash = [_][]const u8{"-"};
+        try flag_set.parse(&single_dash);
+        try std.testing.expectEqual(@as(usize, 1), flag_set.args().len);
+        try std.testing.expectEqualStrings("-", flag_set.args()[0]);
+
+        const bare_terminator = [_][]const u8{"--"};
+        try flag_set.parse(&bare_terminator);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+
+        const flag_like_value = [_][]const u8{ "-s", "--not-a-flag" };
+        try flag_set.parse(&flag_like_value);
+        try std.testing.expectEqualStrings("--not-a-flag", s.*);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+
+        const empty_value = [_][]const u8{"-s="};
+        try flag_set.parse(&empty_value);
+        try std.testing.expectEqualStrings("", s.*);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+
+        const stop_at_positional = [_][]const u8{ "plain", "-b" };
+        try flag_set.parse(&stop_at_positional);
+        try std.testing.expectEqual(@as(usize, 2), flag_set.args().len);
+        try std.testing.expectEqualStrings("plain", flag_set.args()[0]);
+        try std.testing.expectEqualStrings("-b", flag_set.args()[1]);
+    }
+
+    test "parse failures preserve values and emit Go diagnostics" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const b = try flag_set.addBool("b", false, "enable b");
+        const count = try flag_set.addInt("count", 3, "count `times`");
+        const delay = try flag_set.addDuration("delay", 0, "wait");
+        const name = try flag_set.addString("name", "world", "name to greet");
+        const ratio = try flag_set.addFloat("ratio", 1.5, "ratio");
+        const u = try flag_set.addUint("u", 0, "unsigned");
+
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        flag_set.setOutput(&output.writer);
+
+        const Case = struct {
+            arguments: []const []const u8,
+            expected_error: Error,
+            expected_message: []const u8,
+        };
+        const cases = [_]Case{
+            .{
+                .arguments = &.{"-bogus"},
+                .expected_error = error.UnknownFlag,
+                .expected_message = "flag provided but not defined: -bogus",
+            },
+            .{
+                .arguments = &.{"-count"},
+                .expected_error = error.MissingValue,
+                .expected_message = "flag needs an argument: -count",
+            },
+            .{
+                .arguments = &.{"---bad"},
+                .expected_error = error.BadSyntax,
+                .expected_message = "bad flag syntax: ---bad",
+            },
+            .{
+                .arguments = &.{"-count=abc"},
+                .expected_error = error.InvalidValue,
+                .expected_message = "invalid value \"abc\" for flag -count: parse error",
+            },
+            .{
+                .arguments = &.{"-ratio=1e400"},
+                .expected_error = error.OutOfRange,
+                .expected_message = "invalid value \"1e400\" for flag -ratio: value out of range",
+            },
+            .{
+                .arguments = &.{"-b=abc"},
+                .expected_error = error.InvalidValue,
+                .expected_message = "invalid boolean value \"abc\" for -b: parse error",
+            },
+            .{
+                .arguments = &.{"-count="},
+                .expected_error = error.InvalidValue,
+                .expected_message = "invalid value \"\" for flag -count: parse error",
+            },
+        };
+
+        for (cases) |case| {
+            output.clearRetainingCapacity();
+
+            try std.testing.expectError(case.expected_error, flag_set.parse(case.arguments));
+            try std.testing.expectEqualStrings(case.expected_message, flag_set.message().?);
+
+            var expected_output = std.Io.Writer.Allocating.init(allocator);
+            defer expected_output.deinit();
+            try expected_output.writer.print("{s}\n{s}", .{ case.expected_message, sample_usage });
+            try std.testing.expectEqualStrings(expected_output.written(), output.written());
+        }
+
+        try std.testing.expect(!b.*);
+        try std.testing.expectEqual(@as(i64, 3), count.*);
+        try std.testing.expectEqual(@as(i64, 0), delay.*);
+        try std.testing.expectEqualStrings("world", name.*);
+        try std.testing.expectEqual(@as(f64, 1.5), ratio.*);
+        try std.testing.expectEqual(@as(u64, 0), u.*);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.visitedCount());
+
+        output.clearRetainingCapacity();
+        const unknown_with_tail = [_][]const u8{ "-bogus", "tail" };
+        try std.testing.expectError(error.UnknownFlag, flag_set.parse(&unknown_with_tail));
+        try std.testing.expectEqual(@as(usize, 1), flag_set.args().len);
+        try std.testing.expectEqualStrings("tail", flag_set.args()[0]);
+
+        output.clearRetainingCapacity();
+        const separate_bad_value = [_][]const u8{ "-count", "oops", "tail" };
+        try std.testing.expectError(error.InvalidValue, flag_set.parse(&separate_bad_value));
+        try std.testing.expectEqual(@as(usize, 1), flag_set.args().len);
+        try std.testing.expectEqualStrings("tail", flag_set.args()[0]);
+
+        output.clearRetainingCapacity();
+        const bad_syntax_with_tail = [_][]const u8{ "---bad", "tail" };
+        try std.testing.expectError(error.BadSyntax, flag_set.parse(&bad_syntax_with_tail));
+        try std.testing.expectEqual(@as(usize, 2), flag_set.args().len);
+        try std.testing.expectEqualStrings("---bad", flag_set.args()[0]);
+        try std.testing.expectEqualStrings("tail", flag_set.args()[1]);
+    }
+
     fn checkNewName(self: *FlagSet, name: []const u8) Error!void {
         if (name.len == 0 or name[0] == '-' or std.mem.indexOfScalar(u8, name, '=') != null) {
             return error.InvalidName;
@@ -531,6 +784,88 @@ pub const FlagSet = struct {
         _ = try self.addStringImpl(name, default_value, usage, target);
     }
 
+    test "registration exposes metadata and rejects invalid names" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const bool_value = try flag_set.addBool("b", false, "enable b");
+        const int_value = try flag_set.addInt("count", 3, "count `times`");
+        const float_value = try flag_set.addFloat("ratio", 1.5, "ratio");
+        const duration_value = try flag_set.addDuration("delay", 0, "wait");
+        const uint_value = try flag_set.addUint("u", 0, "unsigned");
+        const string_value = try flag_set.addString("name", "world", "name to greet");
+
+        try std.testing.expect(!bool_value.*);
+        try std.testing.expectEqual(@as(i64, 3), int_value.*);
+        try std.testing.expectEqual(@as(f64, 1.5), float_value.*);
+        try std.testing.expectEqual(@as(i64, 0), duration_value.*);
+        try std.testing.expectEqual(@as(u64, 0), uint_value.*);
+        try std.testing.expectEqualStrings("world", string_value.*);
+
+        var bool_var: bool = true;
+        try flag_set.addBoolVar("bv", false, "bool var", &bool_var);
+        try std.testing.expect(!bool_var);
+
+        var int_var: i64 = 99;
+        try flag_set.addIntVar("iv", 7, "int var", &int_var);
+        try std.testing.expectEqual(@as(i64, 7), int_var);
+
+        var uint_var: u64 = 99;
+        try flag_set.addUintVar("uv", 8, "uint var", &uint_var);
+        try std.testing.expectEqual(@as(u64, 8), uint_var);
+
+        var float_var: f64 = 99;
+        try flag_set.addFloatVar("fv", 2.5, "float var", &float_var);
+        try std.testing.expectEqual(@as(f64, 2.5), float_var);
+
+        var duration_var: i64 = 99;
+        try flag_set.addDurationVar("dv", 1_500_000_000, "duration var", &duration_var);
+        try std.testing.expectEqual(@as(i64, 1_500_000_000), duration_var);
+
+        var string_var: []const u8 = "old";
+        try flag_set.addStringVar("sv", "new", "string var", &string_var);
+        try std.testing.expectEqualStrings("new", string_var);
+
+        const count_flag = flag_set.lookup("count").?;
+        try std.testing.expectEqualStrings("count", count_flag.name);
+        try std.testing.expectEqualStrings("count `times`", count_flag.usage);
+        try std.testing.expectEqualStrings("3", count_flag.def_value);
+        try std.testing.expectEqualStrings("int", count_flag.type_name);
+        try std.testing.expect(!count_flag.is_string);
+        try std.testing.expect(!count_flag.is_zero_default);
+        try std.testing.expect(!count_flag.actual);
+
+        const b_flag = flag_set.lookup("b").?;
+        try std.testing.expectEqualStrings("false", b_flag.def_value);
+        try std.testing.expect(b_flag.is_zero_default);
+
+        const delay_flag = flag_set.lookup("delay").?;
+        try std.testing.expectEqualStrings("0s", delay_flag.def_value);
+        try std.testing.expect(delay_flag.is_zero_default);
+
+        const name_flag = flag_set.lookup("name").?;
+        try std.testing.expectEqualStrings("string", name_flag.type_name);
+        try std.testing.expect(name_flag.is_string);
+        try std.testing.expect(!name_flag.is_zero_default);
+
+        try std.testing.expect(flag_set.lookup("missing") == null);
+
+        var rejected_int: i64 = 42;
+        try std.testing.expectError(error.InvalidName, flag_set.addIntVar("", 5, "bad", &rejected_int));
+        try std.testing.expectError(error.InvalidName, flag_set.addIntVar("-bad", 5, "bad", &rejected_int));
+        try std.testing.expectError(error.InvalidName, flag_set.addIntVar("a=b", 5, "bad", &rejected_int));
+        try std.testing.expectEqual(@as(i64, 42), rejected_int);
+
+        var rejected_string: []const u8 = "keep";
+        try std.testing.expectError(error.InvalidName, flag_set.addStringVar("", "new", "bad", &rejected_string));
+        try std.testing.expectEqualStrings("keep", rejected_string);
+
+        try std.testing.expectError(error.DuplicateName, flag_set.addInt("count", 9, "duplicate"));
+        try std.testing.expectEqualStrings("3", flag_set.lookup("count").?.def_value);
+        try std.testing.expectEqual(@as(i64, 3), int_value.*);
+    }
+
     fn replaceMessage(self: *FlagSet, owned: []u8) void {
         if (self.message_text) |old_message| self.allocator.free(old_message);
         self.message_text = owned;
@@ -645,6 +980,67 @@ pub const FlagSet = struct {
         return error.HelpRequested;
     }
 
+    test "help, custom usage hooks, and disabled output" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        const b = try flag_set.addBool("b", false, "enable b");
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        flag_set.setOutput(&output.writer);
+
+        const help_usage = "Usage of prog:\n  -b\tenable b\n";
+        const h_arguments = [_][]const u8{ "-h", "-b" };
+        try std.testing.expectError(error.HelpRequested, flag_set.parse(&h_arguments));
+        try std.testing.expectEqualStrings(help_usage, output.written());
+        try std.testing.expectEqualStrings("flag: help requested", flag_set.message().?);
+        try std.testing.expectEqual(@as(usize, 1), flag_set.args().len);
+        try std.testing.expectEqualStrings("-b", flag_set.args()[0]);
+        try std.testing.expect(!b.*);
+
+        output.clearRetainingCapacity();
+        const help_arguments = [_][]const u8{"-help"};
+        try std.testing.expectError(error.HelpRequested, flag_set.parse(&help_arguments));
+        try std.testing.expectEqualStrings(help_usage, output.written());
+        try std.testing.expectEqualStrings("flag: help requested", flag_set.message().?);
+        try std.testing.expectEqual(@as(usize, 0), flag_set.args().len);
+
+        flag_set.setUsage(writeCustomUsage);
+        output.clearRetainingCapacity();
+        const unknown_arguments = [_][]const u8{ "-bogus", "tail" };
+        try std.testing.expectError(error.UnknownFlag, flag_set.parse(&unknown_arguments));
+        try std.testing.expectEqualStrings(
+            "flag provided but not defined: -bogus\ncustom usage\n",
+            output.written(),
+        );
+        try std.testing.expectEqual(@as(usize, 1), flag_set.args().len);
+        try std.testing.expectEqualStrings("tail", flag_set.args()[0]);
+
+        output.clearRetainingCapacity();
+        try std.testing.expectError(error.HelpRequested, flag_set.parse(&help_arguments));
+        try std.testing.expectEqualStrings("custom usage\n", output.written());
+        try std.testing.expectEqualStrings("flag: help requested", flag_set.message().?);
+
+        var named_set = try FlagSet.init(allocator, "prog");
+        defer named_set.deinit();
+        const h_flag = try named_set.addBool("h", false, "literal h flag");
+        const literal_h = [_][]const u8{"-h"};
+        try named_set.parse(&literal_h);
+        try std.testing.expect(h_flag.*);
+        try std.testing.expectEqual(@as(usize, 0), named_set.args().len);
+
+        flag_set.setOutput(null);
+        const no_output_arguments = [_][]const u8{"-missing"};
+        try std.testing.expectError(error.UnknownFlag, flag_set.parse(&no_output_arguments));
+        try std.testing.expectEqualStrings(
+            "flag provided but not defined: -missing",
+            flag_set.message().?,
+        );
+        try flag_set.printUsage();
+        try flag_set.printDefaults();
+    }
+
     pub fn printUsage(self: *FlagSet) Error!void {
         const writer = self.output orelse return;
         if (self.name.len == 0) {
@@ -658,6 +1054,49 @@ pub const FlagSet = struct {
     pub fn printDefaults(self: *FlagSet) Error!void {
         const writer = self.output orelse return;
         try self.writeDefaults(writer);
+    }
+
+    test "print defaults matches Go layout and quoting" {
+        const allocator = std.testing.allocator;
+        var flag_set = try FlagSet.init(allocator, "prog");
+        defer flag_set.deinit();
+
+        _ = try flag_set.addBool("b", false, "enable b");
+        _ = try flag_set.addInt("count", 3, "count `times`");
+        _ = try flag_set.addDuration("delay", 0, "wait");
+        _ = try flag_set.addString("name", "world", "name to greet");
+        _ = try flag_set.addFloat("ratio", 1.5, "ratio");
+        _ = try flag_set.addUint("u", 0, "unsigned");
+
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        flag_set.setOutput(&output.writer);
+
+        try flag_set.printDefaults();
+        try std.testing.expectEqualStrings(sample_defaults, output.written());
+
+        output.clearRetainingCapacity();
+        try flag_set.printUsage();
+        try std.testing.expectEqualStrings(sample_usage, output.written());
+
+        var quoted_set = try FlagSet.init(allocator, "q");
+        defer quoted_set.deinit();
+        _ = try quoted_set.addString(
+            "out",
+            "a\"b\\\n\x01\x7f\xff",
+            "write `file`\nmore",
+        );
+
+        var quoted_output = std.Io.Writer.Allocating.init(allocator);
+        defer quoted_output.deinit();
+        quoted_set.setOutput(&quoted_output.writer);
+        try quoted_set.printDefaults();
+        try std.testing.expectEqualStrings(
+            "  -out file\n" ++
+                "    \twrite file\n" ++
+                "    \tmore (default \"a\\\"b\\\\\\n\\x01\\x7f\\xff\")\n",
+            quoted_output.written(),
+        );
     }
 
     fn writeDefaults(self: *FlagSet, writer: *std.Io.Writer) Error!void {
@@ -915,442 +1354,6 @@ const CustomValue = struct {
     }
 };
 
-fn writeCustomUsage(set: *FlagSet) Error!void {
-    const writer = set.output orelse return;
-    writer.writeAll("custom usage\n") catch return error.WriteFailed;
-}
-
-const sample_defaults =
-    "  -b\tenable b\n" ++
-    "  -count times\n" ++
-    "    \tcount times (default 3)\n" ++
-    "  -delay duration\n" ++
-    "    \twait\n" ++
-    "  -name string\n" ++
-    "    \tname to greet (default \"world\")\n" ++
-    "  -ratio float\n" ++
-    "    \tratio (default 1.5)\n" ++
-    "  -u uint\n" ++
-    "    \tunsigned\n";
-
-const sample_usage = "Usage of prog:\n" ++ sample_defaults;
-
-test "registration exposes metadata and rejects invalid names" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const bool_value = try set.addBool("b", false, "enable b");
-    const int_value = try set.addInt("count", 3, "count `times`");
-    const float_value = try set.addFloat("ratio", 1.5, "ratio");
-    const duration_value = try set.addDuration("delay", 0, "wait");
-    const uint_value = try set.addUint("u", 0, "unsigned");
-    const string_value = try set.addString("name", "world", "name to greet");
-
-    try std.testing.expect(!bool_value.*);
-    try std.testing.expectEqual(@as(i64, 3), int_value.*);
-    try std.testing.expectEqual(@as(f64, 1.5), float_value.*);
-    try std.testing.expectEqual(@as(i64, 0), duration_value.*);
-    try std.testing.expectEqual(@as(u64, 0), uint_value.*);
-    try std.testing.expectEqualStrings("world", string_value.*);
-
-    var bool_var: bool = true;
-    try set.addBoolVar("bv", false, "bool var", &bool_var);
-    try std.testing.expect(!bool_var);
-
-    var int_var: i64 = 99;
-    try set.addIntVar("iv", 7, "int var", &int_var);
-    try std.testing.expectEqual(@as(i64, 7), int_var);
-
-    var uint_var: u64 = 99;
-    try set.addUintVar("uv", 8, "uint var", &uint_var);
-    try std.testing.expectEqual(@as(u64, 8), uint_var);
-
-    var float_var: f64 = 99;
-    try set.addFloatVar("fv", 2.5, "float var", &float_var);
-    try std.testing.expectEqual(@as(f64, 2.5), float_var);
-
-    var duration_var: i64 = 99;
-    try set.addDurationVar("dv", 1_500_000_000, "duration var", &duration_var);
-    try std.testing.expectEqual(@as(i64, 1_500_000_000), duration_var);
-
-    var string_var: []const u8 = "old";
-    try set.addStringVar("sv", "new", "string var", &string_var);
-    try std.testing.expectEqualStrings("new", string_var);
-
-    const count_flag = set.lookup("count").?;
-    try std.testing.expectEqualStrings("count", count_flag.name);
-    try std.testing.expectEqualStrings("count `times`", count_flag.usage);
-    try std.testing.expectEqualStrings("3", count_flag.def_value);
-    try std.testing.expectEqualStrings("int", count_flag.type_name);
-    try std.testing.expect(!count_flag.is_string);
-    try std.testing.expect(!count_flag.is_zero_default);
-    try std.testing.expect(!count_flag.actual);
-
-    const b_flag = set.lookup("b").?;
-    try std.testing.expectEqualStrings("false", b_flag.def_value);
-    try std.testing.expect(b_flag.is_zero_default);
-
-    const delay_flag = set.lookup("delay").?;
-    try std.testing.expectEqualStrings("0s", delay_flag.def_value);
-    try std.testing.expect(delay_flag.is_zero_default);
-
-    const name_flag = set.lookup("name").?;
-    try std.testing.expectEqualStrings("string", name_flag.type_name);
-    try std.testing.expect(name_flag.is_string);
-    try std.testing.expect(!name_flag.is_zero_default);
-
-    try std.testing.expect(set.lookup("missing") == null);
-
-    var rejected_int: i64 = 42;
-    try std.testing.expectError(error.InvalidName, set.addIntVar("", 5, "bad", &rejected_int));
-    try std.testing.expectError(error.InvalidName, set.addIntVar("-bad", 5, "bad", &rejected_int));
-    try std.testing.expectError(error.InvalidName, set.addIntVar("a=b", 5, "bad", &rejected_int));
-    try std.testing.expectEqual(@as(i64, 42), rejected_int);
-
-    var rejected_string: []const u8 = "keep";
-    try std.testing.expectError(error.InvalidName, set.addStringVar("", "new", "bad", &rejected_string));
-    try std.testing.expectEqualStrings("keep", rejected_string);
-
-    try std.testing.expectError(error.DuplicateName, set.addInt("count", 9, "duplicate"));
-    try std.testing.expectEqualStrings("3", set.lookup("count").?.def_value);
-    try std.testing.expectEqual(@as(i64, 3), int_value.*);
-}
-
-test "parse sets built-in values and tracks remaining arguments" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const verbose = try set.addBool("verbose", false, "verbose");
-    const count = try set.addInt("count", 1, "count");
-    const unsigned = try set.addUint("unsigned", 0, "unsigned");
-    const ratio = try set.addFloat("ratio", 1.0, "ratio");
-    const delay = try set.addDuration("delay", 0, "delay");
-    const name = try set.addString("name", "world", "name");
-
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-    try std.testing.expectEqual(@as(usize, 0), set.visitedCount());
-
-    const arguments = [_][]const u8{
-        "--verbose",
-        "-count",
-        "-42",
-        "-unsigned=0xff",
-        "-ratio",
-        "1.5e2",
-        "-name=zig=lang",
-        "-delay",
-        "1m30s",
-        "tail",
-        "-ignored",
-    };
-    try set.parse(&arguments);
-
-    try std.testing.expect(verbose.*);
-    try std.testing.expectEqual(@as(i64, -42), count.*);
-    try std.testing.expectEqual(@as(u64, 255), unsigned.*);
-    try std.testing.expectEqual(@as(f64, 150.0), ratio.*);
-    try std.testing.expectEqual(@as(i64, 90_000_000_000), delay.*);
-    try std.testing.expectEqualStrings("zig=lang", name.*);
-
-    const remaining = set.args();
-    try std.testing.expectEqual(@as(usize, 2), remaining.len);
-    try std.testing.expectEqualStrings("tail", remaining[0]);
-    try std.testing.expectEqualStrings("-ignored", remaining[1]);
-
-    try std.testing.expect(set.visited("verbose"));
-    try std.testing.expect(set.visited("count"));
-    try std.testing.expect(set.visited("unsigned"));
-    try std.testing.expect(set.visited("ratio"));
-    try std.testing.expect(set.visited("delay"));
-    try std.testing.expect(set.visited("name"));
-    try std.testing.expect(!set.visited("missing"));
-    try std.testing.expectEqual(@as(usize, 6), set.visitedCount());
-    try std.testing.expect(set.lookup("count").?.actual);
-
-    const second = [_][]const u8{ "-count=7", "-name", "copy", "-verbose=false" };
-    try set.parse(&second);
-    try std.testing.expectEqual(@as(i64, 7), count.*);
-    try std.testing.expectEqualStrings("copy", name.*);
-    try std.testing.expect(!verbose.*);
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-    try std.testing.expectEqual(@as(usize, 6), set.visitedCount());
-}
-
-test "parse handles terminators and flag-looking values" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const b = try set.addBool("b", false, "bool");
-    const i = try set.addInt("i", 0, "int");
-    const s = try set.addString("s", "default", "string");
-
-    const with_terminator = [_][]const u8{ "-i", "-7", "-b", "--", "-i", "9" };
-    try set.parse(&with_terminator);
-    try std.testing.expectEqual(@as(i64, -7), i.*);
-    try std.testing.expect(b.*);
-    try std.testing.expectEqual(@as(usize, 2), set.args().len);
-    try std.testing.expectEqualStrings("-i", set.args()[0]);
-    try std.testing.expectEqualStrings("9", set.args()[1]);
-
-    const single_dash = [_][]const u8{"-"};
-    try set.parse(&single_dash);
-    try std.testing.expectEqual(@as(usize, 1), set.args().len);
-    try std.testing.expectEqualStrings("-", set.args()[0]);
-
-    const bare_terminator = [_][]const u8{"--"};
-    try set.parse(&bare_terminator);
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-
-    const flag_like_value = [_][]const u8{ "-s", "--not-a-flag" };
-    try set.parse(&flag_like_value);
-    try std.testing.expectEqualStrings("--not-a-flag", s.*);
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-
-    const empty_value = [_][]const u8{"-s="};
-    try set.parse(&empty_value);
-    try std.testing.expectEqualStrings("", s.*);
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-
-    const stop_at_positional = [_][]const u8{ "plain", "-b" };
-    try set.parse(&stop_at_positional);
-    try std.testing.expectEqual(@as(usize, 2), set.args().len);
-    try std.testing.expectEqualStrings("plain", set.args()[0]);
-    try std.testing.expectEqualStrings("-b", set.args()[1]);
-}
-
-test "parse failures preserve values and emit Go diagnostics" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const b = try set.addBool("b", false, "enable b");
-    const count = try set.addInt("count", 3, "count `times`");
-    const delay = try set.addDuration("delay", 0, "wait");
-    const name = try set.addString("name", "world", "name to greet");
-    const ratio = try set.addFloat("ratio", 1.5, "ratio");
-    const u = try set.addUint("u", 0, "unsigned");
-
-    var output = std.Io.Writer.Allocating.init(allocator);
-    defer output.deinit();
-    set.setOutput(&output.writer);
-
-    const Case = struct {
-        arguments: []const []const u8,
-        expected_error: Error,
-        expected_message: []const u8,
-    };
-    const cases = [_]Case{
-        .{
-            .arguments = &.{"-bogus"},
-            .expected_error = error.UnknownFlag,
-            .expected_message = "flag provided but not defined: -bogus",
-        },
-        .{
-            .arguments = &.{"-count"},
-            .expected_error = error.MissingValue,
-            .expected_message = "flag needs an argument: -count",
-        },
-        .{
-            .arguments = &.{"---bad"},
-            .expected_error = error.BadSyntax,
-            .expected_message = "bad flag syntax: ---bad",
-        },
-        .{
-            .arguments = &.{"-count=abc"},
-            .expected_error = error.InvalidValue,
-            .expected_message = "invalid value \"abc\" for flag -count: parse error",
-        },
-        .{
-            .arguments = &.{"-ratio=1e400"},
-            .expected_error = error.OutOfRange,
-            .expected_message = "invalid value \"1e400\" for flag -ratio: value out of range",
-        },
-        .{
-            .arguments = &.{"-b=abc"},
-            .expected_error = error.InvalidValue,
-            .expected_message = "invalid boolean value \"abc\" for -b: parse error",
-        },
-        .{
-            .arguments = &.{"-count="},
-            .expected_error = error.InvalidValue,
-            .expected_message = "invalid value \"\" for flag -count: parse error",
-        },
-    };
-
-    for (cases) |case| {
-        output.clearRetainingCapacity();
-
-        try std.testing.expectError(case.expected_error, set.parse(case.arguments));
-        try std.testing.expectEqualStrings(case.expected_message, set.message().?);
-
-        var expected_output = std.Io.Writer.Allocating.init(allocator);
-        defer expected_output.deinit();
-        try expected_output.writer.print("{s}\n{s}", .{ case.expected_message, sample_usage });
-        try std.testing.expectEqualStrings(expected_output.written(), output.written());
-    }
-
-    try std.testing.expect(!b.*);
-    try std.testing.expectEqual(@as(i64, 3), count.*);
-    try std.testing.expectEqual(@as(i64, 0), delay.*);
-    try std.testing.expectEqualStrings("world", name.*);
-    try std.testing.expectEqual(@as(f64, 1.5), ratio.*);
-    try std.testing.expectEqual(@as(u64, 0), u.*);
-    try std.testing.expectEqual(@as(usize, 0), set.visitedCount());
-
-    output.clearRetainingCapacity();
-    const unknown_with_tail = [_][]const u8{ "-bogus", "tail" };
-    try std.testing.expectError(error.UnknownFlag, set.parse(&unknown_with_tail));
-    try std.testing.expectEqual(@as(usize, 1), set.args().len);
-    try std.testing.expectEqualStrings("tail", set.args()[0]);
-
-    output.clearRetainingCapacity();
-    const separate_bad_value = [_][]const u8{ "-count", "oops", "tail" };
-    try std.testing.expectError(error.InvalidValue, set.parse(&separate_bad_value));
-    try std.testing.expectEqual(@as(usize, 1), set.args().len);
-    try std.testing.expectEqualStrings("tail", set.args()[0]);
-
-    output.clearRetainingCapacity();
-    const bad_syntax_with_tail = [_][]const u8{ "---bad", "tail" };
-    try std.testing.expectError(error.BadSyntax, set.parse(&bad_syntax_with_tail));
-    try std.testing.expectEqual(@as(usize, 2), set.args().len);
-    try std.testing.expectEqualStrings("---bad", set.args()[0]);
-    try std.testing.expectEqualStrings("tail", set.args()[1]);
-}
-
-test "help, custom usage hooks, and disabled output" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const b = try set.addBool("b", false, "enable b");
-    var output = std.Io.Writer.Allocating.init(allocator);
-    defer output.deinit();
-    set.setOutput(&output.writer);
-
-    const help_usage = "Usage of prog:\n  -b\tenable b\n";
-    const h_arguments = [_][]const u8{ "-h", "-b" };
-    try std.testing.expectError(error.HelpRequested, set.parse(&h_arguments));
-    try std.testing.expectEqualStrings(help_usage, output.written());
-    try std.testing.expectEqualStrings("flag: help requested", set.message().?);
-    try std.testing.expectEqual(@as(usize, 1), set.args().len);
-    try std.testing.expectEqualStrings("-b", set.args()[0]);
-    try std.testing.expect(!b.*);
-
-    output.clearRetainingCapacity();
-    const help_arguments = [_][]const u8{"-help"};
-    try std.testing.expectError(error.HelpRequested, set.parse(&help_arguments));
-    try std.testing.expectEqualStrings(help_usage, output.written());
-    try std.testing.expectEqualStrings("flag: help requested", set.message().?);
-    try std.testing.expectEqual(@as(usize, 0), set.args().len);
-
-    set.setUsage(writeCustomUsage);
-    output.clearRetainingCapacity();
-    const unknown_arguments = [_][]const u8{ "-bogus", "tail" };
-    try std.testing.expectError(error.UnknownFlag, set.parse(&unknown_arguments));
-    try std.testing.expectEqualStrings(
-        "flag provided but not defined: -bogus\ncustom usage\n",
-        output.written(),
-    );
-    try std.testing.expectEqual(@as(usize, 1), set.args().len);
-    try std.testing.expectEqualStrings("tail", set.args()[0]);
-
-    output.clearRetainingCapacity();
-    try std.testing.expectError(error.HelpRequested, set.parse(&help_arguments));
-    try std.testing.expectEqualStrings("custom usage\n", output.written());
-    try std.testing.expectEqualStrings("flag: help requested", set.message().?);
-
-    var named_set = try FlagSet.init(allocator, "prog");
-    defer named_set.deinit();
-    const h_flag = try named_set.addBool("h", false, "literal h flag");
-    const literal_h = [_][]const u8{"-h"};
-    try named_set.parse(&literal_h);
-    try std.testing.expect(h_flag.*);
-    try std.testing.expectEqual(@as(usize, 0), named_set.args().len);
-
-    set.setOutput(null);
-    const no_output_arguments = [_][]const u8{"-missing"};
-    try std.testing.expectError(error.UnknownFlag, set.parse(&no_output_arguments));
-    try std.testing.expectEqualStrings(
-        "flag provided but not defined: -missing",
-        set.message().?,
-    );
-    try set.printUsage();
-    try set.printDefaults();
-}
-
-test "direct set updates visited state only on success" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    const count = try set.addInt("count", 1, "count");
-
-    try std.testing.expectError(error.UnknownFlag, set.set("missing", "5"));
-    try std.testing.expect(!set.visited("count"));
-    try std.testing.expectEqual(@as(usize, 0), set.visitedCount());
-
-    try set.set("count", "5");
-    try std.testing.expectEqual(@as(i64, 5), count.*);
-    try std.testing.expect(set.visited("count"));
-    try std.testing.expectEqual(@as(usize, 1), set.visitedCount());
-
-    try std.testing.expectError(error.InvalidValue, set.set("count", "bad"));
-    try std.testing.expectEqual(@as(i64, 5), count.*);
-    try std.testing.expect(set.visited("count"));
-    try std.testing.expectEqual(@as(usize, 1), set.visitedCount());
-
-    try std.testing.expectError(error.OutOfRange, set.set("count", "999999999999999999999999"));
-    try std.testing.expectEqual(@as(i64, 5), count.*);
-    try std.testing.expect(set.visited("count"));
-    try std.testing.expect(set.message() == null);
-}
-
-test "print defaults matches Go layout and quoting" {
-    const allocator = std.testing.allocator;
-    var set = try FlagSet.init(allocator, "prog");
-    defer set.deinit();
-
-    _ = try set.addBool("b", false, "enable b");
-    _ = try set.addInt("count", 3, "count `times`");
-    _ = try set.addDuration("delay", 0, "wait");
-    _ = try set.addString("name", "world", "name to greet");
-    _ = try set.addFloat("ratio", 1.5, "ratio");
-    _ = try set.addUint("u", 0, "unsigned");
-
-    var output = std.Io.Writer.Allocating.init(allocator);
-    defer output.deinit();
-    set.setOutput(&output.writer);
-
-    try set.printDefaults();
-    try std.testing.expectEqualStrings(sample_defaults, output.written());
-
-    output.clearRetainingCapacity();
-    try set.printUsage();
-    try std.testing.expectEqualStrings(sample_usage, output.written());
-
-    var quoted_set = try FlagSet.init(allocator, "q");
-    defer quoted_set.deinit();
-    _ = try quoted_set.addString(
-        "out",
-        "a\"b\\\n\x01\x7f\xff",
-        "write `file`\nmore",
-    );
-
-    var quoted_output = std.Io.Writer.Allocating.init(allocator);
-    defer quoted_output.deinit();
-    quoted_set.setOutput(&quoted_output.writer);
-    try quoted_set.printDefaults();
-    try std.testing.expectEqualStrings(
-        "  -out file\n" ++
-            "    \twrite file\n" ++
-            "    \tmore (default \"a\\\"b\\\\\\n\\x01\\x7f\\xff\")\n",
-        quoted_output.written(),
-    );
-}
-
 test "custom values parse, render defaults, and classify errors" {
     const allocator = std.testing.allocator;
     var set = try FlagSet.init(allocator, "prog");
@@ -1460,3 +1463,23 @@ test "custom values handle implicit booleans and zero-default overrides" {
         output.written(),
     );
 }
+
+fn writeCustomUsage(set: *FlagSet) Error!void {
+    const writer = set.output orelse return;
+    writer.writeAll("custom usage\n") catch return error.WriteFailed;
+}
+
+const sample_defaults =
+    "  -b\tenable b\n" ++
+    "  -count times\n" ++
+    "    \tcount times (default 3)\n" ++
+    "  -delay duration\n" ++
+    "    \twait\n" ++
+    "  -name string\n" ++
+    "    \tname to greet (default \"world\")\n" ++
+    "  -ratio float\n" ++
+    "    \tratio (default 1.5)\n" ++
+    "  -u uint\n" ++
+    "    \tunsigned\n";
+
+const sample_usage = "Usage of prog:\n" ++ sample_defaults;

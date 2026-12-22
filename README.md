@@ -90,7 +90,8 @@ Built-in scalar parsing follows Go's syntax:
   Go underscore rules. Integers are fixed to 64 bits rather than the platform
   `int`/`uint` width.
 - float: decimal and hexadecimal Go float syntax, `inf`/`infinity`, `nan`, and
-  underscore rules. Formatting matches Go's shortest `%g` representation.
+  underscore rules, plus Zig forms: signed `nan` and hexadecimal floats without
+  a `p` exponent. Formatting matches Go's shortest `%g` representation.
 - duration: Go `time.ParseDuration` syntax (`ns`, `us`, `µs`, `μs`, `ms`,
   `s`, `m`, `h`) and `time.Duration.String()` formatting.
 - string: accepted as-is and copied into set-owned storage.
@@ -228,6 +229,9 @@ default quoting, and omission of zero defaults.
   error.
 - Output write failures return `error.WriteFailed`; Go ignores many writer
   errors in its diagnostic and defaults printers.
+- Float parsing also accepts Zig-only forms that Go's `strconv.ParseFloat`
+  rejects: signed `nan` (`+nan`/`-nan`) and hexadecimal floats without a `p`
+  exponent (`0x1.8`).
 - Zero-default detection is controlled by the optional `is_zero_default`
   callback instead of Go's reflection-based heuristic.
 - String quoting covers Go-style escapes, invalid UTF-8 bytes, and common

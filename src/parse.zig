@@ -3,8 +3,9 @@
 //! This module intentionally follows the observable rules of Go's
 //! `strconv.ParseBool`, `strconv.ParseInt`, `strconv.ParseUint`,
 //! `strconv.ParseFloat`, `strconv.FormatFloat(..., 'g', -1, 64)`,
-//! `time.ParseDuration`, and `time.Duration.String`. Errors are normalized to
-//! the small `ValueError` set used by flag values.
+//! `time.ParseDuration`, and `time.Duration.String`. Float parsing also accepts
+//! Zig forms (signed `nan` and hexadecimal floats without a `p` exponent).
+//! Errors are normalized to the small `ValueError` set used by flag values.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,6 +37,18 @@ pub fn parseBool(text: []const u8) ValueError!bool {
     return error.InvalidValue;
 }
 
+test "parse and format bool" {
+    try std.testing.expect(try parseBool("1"));
+    try std.testing.expect(try parseBool("T"));
+    try std.testing.expect(try parseBool("True"));
+    try std.testing.expect(try parseBool("true"));
+    try std.testing.expect(!try parseBool("0"));
+    try std.testing.expect(!try parseBool("FALSE"));
+    try std.testing.expect(!try parseBool("false"));
+    try std.testing.expectError(error.InvalidValue, parseBool("yes"));
+    try std.testing.expectError(error.InvalidValue, parseBool("TRUE "));
+}
+
 pub fn parseInt(text: []const u8) ValueError!i64 {
     if (text.len == 0) return error.InvalidValue;
 
@@ -60,6 +73,43 @@ pub fn parseInt(text: []const u8) ValueError!i64 {
 
 pub fn parseUint(text: []const u8) ValueError!u64 {
     return parseUintBaseZero(text);
+}
+
+test "parse integer base zero and range" {
+    const cases = [_]struct { text: []const u8, expected: i64 }{
+        .{ .text = "0", .expected = 0 },
+        .{ .text = "010", .expected = 8 },
+        .{ .text = "0_10", .expected = 8 },
+        .{ .text = "0b10", .expected = 2 },
+        .{ .text = "0B_1_0", .expected = 2 },
+        .{ .text = "0b1_0", .expected = 2 },
+        .{ .text = "0o10", .expected = 8 },
+        .{ .text = "0o7_0", .expected = 56 },
+        .{ .text = "0x10", .expected = 16 },
+        .{ .text = "0x_1", .expected = 1 },
+        .{ .text = "0x1_0", .expected = 16 },
+        .{ .text = "-0x10", .expected = -16 },
+        .{ .text = "+010", .expected = 8 },
+        .{ .text = "1_000", .expected = 1000 },
+        .{ .text = "9223372036854775807", .expected = std.math.maxInt(i64) },
+        .{ .text = "-9223372036854775808", .expected = std.math.minInt(i64) },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, try parseInt(case.text));
+    }
+
+    const invalid = [_][]const u8{ "", "+", "-", "08", "0x", "0b", "_1", "1_", "1__0", "0_" };
+    for (invalid) |text| {
+        try std.testing.expectError(error.InvalidValue, parseInt(text));
+    }
+    try std.testing.expectError(error.OutOfRange, parseInt("9223372036854775808"));
+    try std.testing.expectError(error.OutOfRange, parseInt("-9223372036854775809"));
+    try std.testing.expectError(error.InvalidValue, parseUint("+10"));
+    try std.testing.expectError(error.InvalidValue, parseUint("-10"));
+    try std.testing.expectError(error.OutOfRange, parseUint("18446744073709551616"));
+    try std.testing.expectEqual(@as(u64, 2), try parseUint("0b1_0"));
+    try std.testing.expectEqual(@as(u64, 56), try parseUint("0o7_0"));
+    try std.testing.expectEqual(@as(u64, 16), try parseUint("0x1_0"));
 }
 
 fn parseUintBaseZero(original: []const u8) ValueError!u64 {
@@ -159,13 +209,15 @@ fn underscoreOK(text: []const u8) bool {
     return saw != '_';
 }
 
-/// Parse a Go-style float literal and reject syntax accepted by Zig but not Go.
+/// Parse a Go- or Zig-style float literal.
 /// Go accepts signed `inf`/`infinity`, unsigned `nan`, decimal and hexadecimal
-/// floats (hex requires a `p` exponent), and underscore separators.
+/// floats (hex requires a `p` exponent), and underscore separators. Zig syntax
+/// additionally accepts signed `nan` and hexadecimal floats without a `p`
+/// exponent.
 pub fn parseFloat(allocator: Allocator, text: []const u8) ValueError!f64 {
     if (text.len == 0) return error.InvalidValue;
 
-    if (std.ascii.eqlIgnoreCase(text, "nan")) return std.math.nan(f64);
+    if (parseNan(text)) return std.math.nan(f64);
     if (parseInf(text)) |value| return value;
 
     var i: usize = 0;
@@ -229,8 +281,6 @@ pub fn parseFloat(allocator: Allocator, text: []const u8) ValueError!f64 {
             if (text[i] == '_') saw_underscore = true;
             i += 1;
         }
-    } else if (hex) {
-        return error.InvalidValue;
     }
 
     if (i != text.len) return error.InvalidValue;
@@ -268,6 +318,40 @@ fn parseInf(text: []const u8) ?f64 {
     }
     const inf = std.math.inf(f64);
     return if (negative) -inf else inf;
+}
+
+fn parseNan(text: []const u8) bool {
+    var s = text;
+    if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s = s[1..];
+    return std.ascii.eqlIgnoreCase(s, "nan");
+}
+
+test "parse float syntax and special values" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(std.math.isNan(try parseFloat(allocator, "NaN")));
+    try std.testing.expect(std.math.isNan(try parseFloat(allocator, "+nan")));
+    try std.testing.expect(std.math.isNan(try parseFloat(allocator, "-NaN")));
+    try std.testing.expectEqual(std.math.inf(f64), try parseFloat(allocator, "inf"));
+    try std.testing.expectEqual(std.math.inf(f64), try parseFloat(allocator, "+INFINITY"));
+    try std.testing.expectEqual(-std.math.inf(f64), try parseFloat(allocator, "-Inf"));
+    try std.testing.expectEqual(@as(f64, 3.0), try parseFloat(allocator, "0x1.8p1"));
+    try std.testing.expectEqual(@as(f64, 0.25), try parseFloat(allocator, "0X1P-2"));
+    try std.testing.expectEqual(@as(f64, 1.5), try parseFloat(allocator, "0x1.8"));
+    try std.testing.expectEqual(@as(f64, 0.5), try parseFloat(allocator, "0x.8"));
+    try std.testing.expectEqual(@as(f64, 16.0), try parseFloat(allocator, "0x1_0"));
+    try std.testing.expectEqual(@as(f64, 10.01), try parseFloat(allocator, "1_0.0_1"));
+    try std.testing.expectEqual(@as(f64, 1e10), try parseFloat(allocator, "1e1_0"));
+
+    const invalid = [_][]const u8{
+        "infin", "0x",   "0x1p",   "1e", "1e+", "1_.0", "1._0",
+        "_1.0",  "1.0_", "0x1_p0",
+    };
+    for (invalid) |text| {
+        try std.testing.expectError(error.InvalidValue, parseFloat(allocator, text));
+    }
+    try std.testing.expectError(error.OutOfRange, parseFloat(allocator, "1e400"));
+    try std.testing.expectError(error.OutOfRange, parseFloat(allocator, "-1e400"));
+    try std.testing.expectEqual(@as(f64, 0), try parseFloat(allocator, "1e-400"));
 }
 
 /// Write Go's `strconv.FormatFloat(value, 'g', -1, 64)` representation.
@@ -373,6 +457,34 @@ pub fn writeFloat(writer: *std.Io.Writer, value: f64) std.Io.Writer.Error!void {
     }
 
     try writer.writeAll(output_buffer[0..out]);
+}
+
+test "format float follows Go shortest g" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { value: f64, expected: []const u8 }{
+        .{ .value = 0, .expected = "0" },
+        .{ .value = -0.0, .expected = "-0" },
+        .{ .value = 1, .expected = "1" },
+        .{ .value = 1.234, .expected = "1.234" },
+        .{ .value = 0.0001, .expected = "0.0001" },
+        .{ .value = 0.00001, .expected = "1e-05" },
+        .{ .value = 100000, .expected = "100000" },
+        .{ .value = 1000000, .expected = "1e+06" },
+        .{ .value = 1e20, .expected = "1e+20" },
+        .{ .value = 1e-20, .expected = "1e-20" },
+        .{ .value = 123456789, .expected = "1.23456789e+08" },
+        .{ .value = std.math.inf(f64), .expected = "+Inf" },
+        .{ .value = -std.math.inf(f64), .expected = "-Inf" },
+        .{ .value = std.math.nan(f64), .expected = "NaN" },
+        .{ .value = std.math.floatMax(f64), .expected = "1.7976931348623157e+308" },
+        .{ .value = std.math.floatMin(f64), .expected = "2.2250738585072014e-308" },
+    };
+    for (cases) |case| {
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        try writeFloat(&aw.writer, case.value);
+        try std.testing.expectEqualStrings(case.expected, aw.written());
+    }
 }
 
 /// Parse a Go duration such as `1h2m3.5s` into nanoseconds.
@@ -555,130 +667,6 @@ pub fn writeDuration(writer: *std.Io.Writer, duration: i64) std.Io.Writer.Error!
     try writer.writeAll(buffer[w..]);
 }
 
-fn formatFraction(buffer: []u8, w: *usize, value: *u64, precision: usize) void {
-    var should_print = false;
-    var i: usize = 0;
-    while (i < precision) : (i += 1) {
-        const digit = value.* % 10;
-        should_print = should_print or digit != 0;
-        if (should_print) {
-            w.* -= 1;
-            buffer[w.*] = '0' + @as(u8, @intCast(digit));
-        }
-        value.* /= 10;
-    }
-    if (should_print) {
-        w.* -= 1;
-        buffer[w.*] = '.';
-    }
-}
-
-fn formatInteger(buffer: []u8, w: *usize, initial_value: u64) void {
-    var value = initial_value;
-    if (value == 0) {
-        w.* -= 1;
-        buffer[w.*] = '0';
-        return;
-    }
-    while (value > 0) {
-        w.* -= 1;
-        buffer[w.*] = '0' + @as(u8, @intCast(value % 10));
-        value /= 10;
-    }
-}
-
-test "parse and format bool" {
-    try std.testing.expect(try parseBool("1"));
-    try std.testing.expect(try parseBool("T"));
-    try std.testing.expect(try parseBool("True"));
-    try std.testing.expect(!try parseBool("0"));
-    try std.testing.expect(!try parseBool("FALSE"));
-    try std.testing.expectError(error.InvalidValue, parseBool("yes"));
-    try std.testing.expectError(error.InvalidValue, parseBool("TRUE "));
-}
-
-test "parse integer base zero and range" {
-    const cases = [_]struct { text: []const u8, expected: i64 }{
-        .{ .text = "0", .expected = 0 },
-        .{ .text = "010", .expected = 8 },
-        .{ .text = "0_10", .expected = 8 },
-        .{ .text = "0b10", .expected = 2 },
-        .{ .text = "0B_1_0", .expected = 2 },
-        .{ .text = "0o10", .expected = 8 },
-        .{ .text = "0x10", .expected = 16 },
-        .{ .text = "0x_1", .expected = 1 },
-        .{ .text = "-0x10", .expected = -16 },
-        .{ .text = "+010", .expected = 8 },
-        .{ .text = "1_000", .expected = 1000 },
-        .{ .text = "9223372036854775807", .expected = std.math.maxInt(i64) },
-        .{ .text = "-9223372036854775808", .expected = std.math.minInt(i64) },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.expected, try parseInt(case.text));
-    }
-
-    const invalid = [_][]const u8{ "", "+", "-", "08", "0x", "0b", "_1", "1_", "1__0", "0_" };
-    for (invalid) |text| {
-        try std.testing.expectError(error.InvalidValue, parseInt(text));
-    }
-    try std.testing.expectError(error.OutOfRange, parseInt("9223372036854775808"));
-    try std.testing.expectError(error.OutOfRange, parseInt("-9223372036854775809"));
-    try std.testing.expectError(error.InvalidValue, parseUint("+10"));
-    try std.testing.expectError(error.InvalidValue, parseUint("-10"));
-    try std.testing.expectError(error.OutOfRange, parseUint("18446744073709551616"));
-}
-
-test "parse float syntax and special values" {
-    const allocator = std.testing.allocator;
-    try std.testing.expect(std.math.isNan(try parseFloat(allocator, "NaN")));
-    try std.testing.expectEqual(std.math.inf(f64), try parseFloat(allocator, "inf"));
-    try std.testing.expectEqual(std.math.inf(f64), try parseFloat(allocator, "+INFINITY"));
-    try std.testing.expectEqual(-std.math.inf(f64), try parseFloat(allocator, "-Inf"));
-    try std.testing.expectEqual(@as(f64, 3.0), try parseFloat(allocator, "0x1.8p1"));
-    try std.testing.expectEqual(@as(f64, 0.25), try parseFloat(allocator, "0X1P-2"));
-    try std.testing.expectEqual(@as(f64, 10.01), try parseFloat(allocator, "1_0.0_1"));
-    try std.testing.expectEqual(@as(f64, 1e10), try parseFloat(allocator, "1e1_0"));
-
-    const invalid = [_][]const u8{
-        "+nan", "-nan", "infin", "0x",     "0x1p", "1e", "1e+", "1_.0",
-        "1._0", "_1.0", "1.0_",  "0x1_p0",
-    };
-    for (invalid) |text| {
-        try std.testing.expectError(error.InvalidValue, parseFloat(allocator, text));
-    }
-    try std.testing.expectError(error.OutOfRange, parseFloat(allocator, "1e400"));
-    try std.testing.expectError(error.OutOfRange, parseFloat(allocator, "-1e400"));
-    try std.testing.expectEqual(@as(f64, 0), try parseFloat(allocator, "1e-400"));
-}
-
-test "format float follows Go shortest g" {
-    const allocator = std.testing.allocator;
-    const cases = [_]struct { value: f64, expected: []const u8 }{
-        .{ .value = 0, .expected = "0" },
-        .{ .value = -0.0, .expected = "-0" },
-        .{ .value = 1, .expected = "1" },
-        .{ .value = 1.234, .expected = "1.234" },
-        .{ .value = 0.0001, .expected = "0.0001" },
-        .{ .value = 0.00001, .expected = "1e-05" },
-        .{ .value = 100000, .expected = "100000" },
-        .{ .value = 1000000, .expected = "1e+06" },
-        .{ .value = 1e20, .expected = "1e+20" },
-        .{ .value = 1e-20, .expected = "1e-20" },
-        .{ .value = 123456789, .expected = "1.23456789e+08" },
-        .{ .value = std.math.inf(f64), .expected = "+Inf" },
-        .{ .value = -std.math.inf(f64), .expected = "-Inf" },
-        .{ .value = std.math.nan(f64), .expected = "NaN" },
-        .{ .value = std.math.floatMax(f64), .expected = "1.7976931348623157e+308" },
-        .{ .value = std.math.floatMin(f64), .expected = "2.2250738585072014e-308" },
-    };
-    for (cases) |case| {
-        var aw = std.Io.Writer.Allocating.init(allocator);
-        defer aw.deinit();
-        try writeFloat(&aw.writer, case.value);
-        try std.testing.expectEqualStrings(case.expected, aw.written());
-    }
-}
-
 test "parse and format duration" {
     const cases = [_]struct { text: []const u8, expected: i64, formatted: []const u8 }{
         .{ .text = "0", .expected = 0, .formatted = "0s" },
@@ -710,5 +698,37 @@ test "parse and format duration" {
     const invalid = [_][]const u8{ "", "+", "-", ".s", "1e3s", "1d", "1", "999999999999999999999999ns" };
     for (invalid) |text| {
         try std.testing.expectError(error.InvalidValue, parseDuration(text));
+    }
+}
+
+fn formatFraction(buffer: []u8, w: *usize, value: *u64, precision: usize) void {
+    var should_print = false;
+    var i: usize = 0;
+    while (i < precision) : (i += 1) {
+        const digit = value.* % 10;
+        should_print = should_print or digit != 0;
+        if (should_print) {
+            w.* -= 1;
+            buffer[w.*] = '0' + @as(u8, @intCast(digit));
+        }
+        value.* /= 10;
+    }
+    if (should_print) {
+        w.* -= 1;
+        buffer[w.*] = '.';
+    }
+}
+
+fn formatInteger(buffer: []u8, w: *usize, initial_value: u64) void {
+    var value = initial_value;
+    if (value == 0) {
+        w.* -= 1;
+        buffer[w.*] = '0';
+        return;
+    }
+    while (value > 0) {
+        w.* -= 1;
+        buffer[w.*] = '0' + @as(u8, @intCast(value % 10));
+        value /= 10;
     }
 }
